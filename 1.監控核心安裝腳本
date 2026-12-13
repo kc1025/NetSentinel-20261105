@@ -106,6 +106,9 @@ MSG_FILE="/tmp/netsentinel_msg.txt"
 
 ORG_NAME=$(grep -o '"org_name": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4)
 TITLE=$(grep -o '"report_title": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4)
+# 管理後台可改 log_import_dir，檢核模組必須跟著用同一個目錄
+LOG_IMPORT_DIR=$(grep -o '"log_import_dir": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4)
+[ -n "$LOG_IMPORT_DIR" ] && NETSENTINEL_LOG_DIR="$LOG_IMPORT_DIR" && export NETSENTINEL_LOG_DIR
 
 {
     echo "=================================================="
@@ -118,12 +121,34 @@ TITLE=$(grep -o '"report_title": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "【一、 監控主機資產清單】"
-    grep -o '{"name": *"[^"]*", *"ip": *"[^"]*", *"role": *"[^"]*"}' "$CONFIG" | while read -r line; do
-        h_name=$(echo "$line" | sed 's/.*"name": *"\([^"]*\)".*/\1/')
-        h_ip=$(echo "$line" | sed 's/.*"ip": *"\([^"]*\)".*/\1/')
-        h_role=$(echo "$line" | sed 's/.*"role": *"\([^"]*\)".*/\1/')
-        printf "• %-16s (%-15s) - %s\n" "$h_name" "$h_ip" "$h_role"
-    done
+    # 後台存檔會把 config.json 展開成多行 JSON，不能再用單行 grep 抓主機；
+    # 改用 python3（管理後台本來就需要）正確解析，失敗時退回舊 grep。
+    HOST_LINES=""
+    if command -v python3 >/dev/null 2>&1; then
+        HOST_LINES=$(python3 - "$CONFIG" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        cfg = json.load(f)
+    for h in cfg.get("hosts", []):
+        print("%s\t%s\t%s" % (h.get("name", ""), h.get("ip", ""), h.get("role", "")))
+except Exception:
+    sys.exit(1)
+PYEOF
+)
+    fi
+    if [ -n "$HOST_LINES" ]; then
+        printf '%s\n' "$HOST_LINES" | while IFS="$(printf '\t')" read -r h_name h_ip h_role; do
+            printf "• %-16s (%-15s) - %s\n" "$h_name" "$h_ip" "$h_role"
+        done
+    else
+        grep -o '{"name": *"[^"]*", *"ip": *"[^"]*", *"role": *"[^"]*"}' "$CONFIG" | while read -r line; do
+            h_name=$(echo "$line" | sed 's/.*"name": *"\([^"]*\)".*/\1/')
+            h_ip=$(echo "$line" | sed 's/.*"ip": *"\([^"]*\)".*/\1/')
+            h_role=$(echo "$line" | sed 's/.*"role": *"\([^"]*\)".*/\1/')
+            printf "• %-16s (%-15s) - %s\n" "$h_name" "$h_ip" "$h_role"
+        done
+    fi
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "【二、 核心備份檢核 (A.8.13)】"

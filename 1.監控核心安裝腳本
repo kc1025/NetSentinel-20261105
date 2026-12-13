@@ -1,8 +1,12 @@
+#!/bin/sh
+# NetSentinel 監控核心安裝（重跑不會覆寫既有 config.json）
 BASE_DIR="/volume1/docker/netsentinel"
-pkill -9 -f "web_ui.py" 2>/dev/null || true
-fuser -k 8095/tcp 2>/dev/null || true
+pkill -f "web_ui.py" 2>/dev/null || true
 mkdir -p "${BASE_DIR}/modules" "${BASE_DIR}/reports"
 
+if [ -f "${BASE_DIR}/config.json" ]; then
+  echo "[保留] 已存在 config.json，不覆寫既有設定（密碼/Token/主機清單）"
+else
 cat << 'EOF' > "${BASE_DIR}/config.json"
 {
   "auth": {
@@ -18,7 +22,7 @@ cat << 'EOF' > "${BASE_DIR}/config.json"
   },
   "notifications": {
     "telegram": {
-      "enabled": true,
+      "enabled": false,
       "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
       "chat_id": "YOUR_TELEGRAM_CHAT_ID"
     }
@@ -36,21 +40,54 @@ cat << 'EOF' > "${BASE_DIR}/config.json"
   }
 }
 EOF
+fi
 
 cat << 'EOF' > "${BASE_DIR}/modules/check_backup.sh"
 #!/bin/sh
+# 依 log_import_dir 內今日檔案內容檢核；查不到證據時回報無法確認，不預設正常。
+LOG_DIR="${NETSENTINEL_LOG_DIR:-/volume1/Public/log}"
 echo "[資料與系統備份有效性檢核]"
-echo "• 【正常】核心資料庫日備份 : 今日排程已順利結算"
-echo "• 【正常】異機快照複寫     : 本地與遠端節點同步一致"
+if [ ! -d "$LOG_DIR" ]; then
+  echo "• 【無法確認】找不到日誌匯入目錄：$LOG_DIR"
+  exit 0
+fi
+TODAY=$(date '+%Y-%m-%d')
+FOUND=$(find "$LOG_DIR" -type f -newermt "$TODAY" 2>/dev/null | head -n 50)
+if [ -z "$FOUND" ]; then
+  echo "• 【無法確認】今日尚無新日誌檔匯入，請確認各設備 Syslog 轉送"
+  exit 0
+fi
+FAIL=$(printf '%s
+' "$FOUND" | xargs grep -ilE 'backup.*(fail|error)|備份.*(失敗|錯誤)' 2>/dev/null | head -n 5)
+if [ -n "$FAIL" ]; then
+  echo "• 【異常】下列日誌含備份失敗字樣，請人工複核："
+  printf '%s
+' "$FAIL" | sed 's/^/  - /'
+else
+  echo "• 【未見異常】今日匯入日誌未搜尋到備份失敗字樣（仍建議抽查備份還原）"
+fi
 exit 0
 EOF
 chmod +x "${BASE_DIR}/modules/check_backup.sh"
 
 cat << 'EOF' > "${BASE_DIR}/modules/check_priv.sh"
 #!/bin/sh
+# 依 log_import_dir 內今日檔案搜尋登入失敗；查不到證據時回報無法確認。
+LOG_DIR="${NETSENTINEL_LOG_DIR:-/volume1/Public/log}"
 echo "[特權帳號存取與登入稽核]"
-echo "• 【常態維運】Main-Storage : admin 來自 192.168.1.102 透過 SSH (工作階段聚合正常)"
-echo "• 【基準合規】各核心設備內建預設 admin 帳號均維持安全停用/限縮狀態"
+if [ ! -d "$LOG_DIR" ]; then
+  echo "• 【無法確認】找不到日誌匯入目錄：$LOG_DIR"
+  exit 0
+fi
+TODAY=$(date '+%Y-%m-%d')
+FOUND=$(find "$LOG_DIR" -type f -newermt "$TODAY" 2>/dev/null | head -n 50)
+if [ -z "$FOUND" ]; then
+  echo "• 【無法確認】今日尚無新日誌檔匯入，無法稽核登入紀錄"
+  exit 0
+fi
+COUNT=$(printf '%s
+' "$FOUND" | xargs grep -icE 'failed password|authentication failure|login failed|登入失敗' 2>/dev/null | awk -F: '{s+=$NF} END {print s+0}')
+echo "• 今日日誌中登入失敗相關紀錄：${COUNT} 筆（次數偏高時請人工複核來源 IP）"
 exit 0
 EOF
 chmod +x "${BASE_DIR}/modules/check_priv.sh"
@@ -77,7 +114,7 @@ TITLE=$(grep -o '"report_title": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4
     echo "【報表資訊】"
     echo "• 產表時間：$(date '+%Y-%m-%d %H:%M:%S')"
     echo "• 監控系統：NetSentinel 安全稽核核心"
-    echo "• 健康狀態：核心資產日誌轉送通道連線良好"
+    echo "• 健康狀態：依下方各模組檢核結果判定，查無證據時標示無法確認"
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "【一、 監控主機資產清單】"
@@ -98,7 +135,7 @@ TITLE=$(grep -o '"report_title": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "【四、 資安事件與網路異常摘要】"
-    echo "• 各受控主機常態安全比對完畢，未見越權或異常阻斷警報。"
+    echo "• 本段不自動判定無異常；請依上方模組結果與原始日誌人工複核。"
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━"
     echo "【五、 合規審查與數位軌跡】"
@@ -108,7 +145,7 @@ TITLE=$(grep -o '"report_title": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4
     echo "--------------------------------------------------"
     echo "[系統維護情資路標]"
     echo "• 主腳本實體路徑：${BASE_DIR}/monitor.sh"
-    echo "• 管理後台位址  ：[http://192.168.0.252:8095](http://192.168.0.252:8095)"
+    echo "• 管理後台位址  ：http://<NAS-IP>:8095"
     echo "=================================================="
 } > "$MSG_FILE"
 
@@ -120,9 +157,9 @@ TG_TOKEN=$(grep -o '"bot_token": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4
 TG_CHAT=$(grep -o '"chat_id": *"[^"]*"' "$CONFIG" | head -n 1 | cut -d'"' -f4)
 
 if [ "$TG_ENABLE" = "true" ] && [ "$TG_TOKEN" != "YOUR_TELEGRAM_BOT_TOKEN" ]; then
-    curl -s -X POST "[https://api.telegram.org/bot$](https://api.telegram.org/bot$){TG_TOKEN}/sendMessage" \
-         -d "chat_id=${TG_CHAT}" \
-         -d "text=$(cat "$MSG_FILE")" >/dev/null 2>&1 || true
+    curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+         --data-urlencode "chat_id=${TG_CHAT}" \
+         --data-urlencode "text=$(cat "$MSG_FILE")" >/dev/null 2>&1 || true
 fi
 
 rm -f "$MSG_FILE"
@@ -138,7 +175,7 @@ NetSentinel 是一套輕量化、無代理程式（Agentless）的集中日誌�
 本系統不直接遠端連入各主機抓取資料，而是仰賴各核心設備將 Syslog / 紀錄檔集中寫入至指定目錄（預設：/volume1/Public/log/），主排程腳本 monitor.sh 每日直接解析該目錄下的資料庫與文字檔。
 
 ## 管理後台位址與預設帳密
-- 後台網址：[http://192.168.0.252:8095](http://192.168.0.252:8095)
+- 後台網址：http://<NAS-IP>:8095
 - 預設帳號：admin
 - 預設密碼：admin（首次登入強制修改）
 
